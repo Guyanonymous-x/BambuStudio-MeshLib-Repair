@@ -1,0 +1,480 @@
+diff --git a/src/slic3r/CMakeLists.txt b/src/slic3r/CMakeLists.txt
+index 3283d26..bd1b5f5 100644
+--- a/src/slic3r/CMakeLists.txt
++++ b/src/slic3r/CMakeLists.txt
+@@ -716,6 +716,8 @@ set(SLIC3R_GUI_SOURCES
+     Utils/Http.hpp
+     Utils/FixModelByWin10.cpp
+     Utils/FixModelByWin10.hpp
++    Utils/MeshLibRepair.cpp
++    Utils/MeshLibRepair.hpp
+     Utils/Bonjour.cpp
+     Utils/Bonjour.hpp
+     Utils/BBLUtil.hpp
+diff --git a/src/slic3r/GUI/GUI_Factories.cpp b/src/slic3r/GUI/GUI_Factories.cpp
+index 070f1e6..e267391 100644
+--- a/src/slic3r/GUI/GUI_Factories.cpp
++++ b/src/slic3r/GUI/GUI_Factories.cpp
+@@ -22,6 +22,7 @@
+ 
+ #include <boost/algorithm/string.hpp>
+ #include "slic3r/Utils/FixModelByWin10.hpp"
++#include "slic3r/Utils/MeshLibRepair.hpp"
+ #include "ParamsPanel.hpp"
+ #include "libslic3r/Log.hpp"
+ 
+@@ -885,6 +886,21 @@ wxMenuItem* MenuFactory::append_menu_item_fix_through_netfabb(wxMenu* menu)
+     if (!is_windows10())
+         return nullptr;
+ 
++    if (is_meshlib_repair_available()) {
++        append_menu_item(menu, wxID_ANY, _L("Scan object for errors..."), "",
++            [](wxCommandEvent&) {
++                MeshLibRepairModeScope mode(MeshLibRepairMode::Window);
++                obj_list()->fix_through_netfabb();
++            }, "", menu,
++            []() {return plater()->can_fix_through_netfabb(); }, plater());
++        return append_menu_item(menu, wxID_ANY, _L("Auto check and repair"), "",
++            [](wxCommandEvent&) {
++                MeshLibRepairModeScope mode(MeshLibRepairMode::Automatic);
++                obj_list()->fix_through_netfabb();
++            }, "", menu,
++            []() {return plater()->can_fix_through_netfabb(); }, plater());
++    }
++
+     wxMenuItem* menu_item = append_menu_item(menu, wxID_ANY, _L("Fix model"), "",
+         [](wxCommandEvent&) { obj_list()->fix_through_netfabb(); }, "", menu,
+         []() {return plater()->can_fix_through_netfabb(); }, plater());
+diff --git a/src/slic3r/GUI/GUI_ObjectList.cpp b/src/slic3r/GUI/GUI_ObjectList.cpp
+index 8727ece..b2c1500 100644
+--- a/src/slic3r/GUI/GUI_ObjectList.cpp
++++ b/src/slic3r/GUI/GUI_ObjectList.cpp
+@@ -33,6 +33,7 @@
+ #include <wx/headerctrl.h>
+ 
+ #include "slic3r/Utils/FixModelByWin10.hpp"
++#include "slic3r/Utils/MeshLibRepair.hpp"
+ #include "libslic3r/Format/bbs_3mf.hpp"
+ #include "libslic3r/PrintConfig.hpp"
+ 
+@@ -6947,6 +6948,8 @@ void ObjectList::fix_through_netfabb()
+     std::vector<std::string>                           succes_models;
+     //                   model_name     failing reason
+     std::vector<std::pair<std::string, std::string>>   failed_models;
++    // scanned in the MeshLib window, which was then closed without using a result
++    std::vector<std::string>                           unchanged_models;
+ 
+     std::vector<int> obj_idxs, vol_idxs;
+     get_selection_indexes(obj_idxs, vol_idxs);
+@@ -6958,7 +6961,7 @@ void ObjectList::fix_through_netfabb()
+     if (vol_idxs.empty()) {
+ #if !FIX_THROUGH_NETFABB_ALWAYS
+         for (int i = int(obj_idxs.size())-1; i >= 0; --i)
+-                if (object(obj_idxs[i])->get_repaired_errors_count() == 0)
++                if (!is_meshlib_repair_available() && object(obj_idxs[i])->get_repaired_errors_count() == 0)
+                     obj_idxs.erase(obj_idxs.begin()+i);
+ #endif // FIX_THROUGH_NETFABB_ALWAYS
+         for (int obj_idx : obj_idxs)
+@@ -6970,7 +6973,7 @@ void ObjectList::fix_through_netfabb()
+         if (obj) {
+ #if !FIX_THROUGH_NETFABB_ALWAYS
+             for (int i = int(vol_idxs.size()) - 1; i >= 0; --i)
+-                if (obj->get_repaired_errors_count(vol_idxs[i]) == 0)
++                if (!is_meshlib_repair_available() && obj->get_repaired_errors_count(vol_idxs[i]) == 0)
+                     vol_idxs.erase(vol_idxs.begin() + i);
+ #endif // FIX_THROUGH_NETFABB_ALWAYS
+             for (int vol_idx : vol_idxs)
+@@ -7006,7 +7009,7 @@ void ObjectList::fix_through_netfabb()
+ 
+     auto plater = wxGetApp().plater();
+ 
+-    auto fix_and_update_progress = [this, plater, model_names](const int obj_idx, const int vol_idx,
++    auto fix_and_update_progress = [this, plater, model_names, &unchanged_models](const int obj_idx, const int vol_idx,
+                                           int model_idx,
+                                           ProgressDialog& progress_dlg,
+                                           std::vector<std::string>& succes_models,
+@@ -7026,6 +7029,10 @@ void ObjectList::fix_through_netfabb()
+         std::string res;
+         if (!fix_model_by_win10_sdk_gui(*(object(obj_idx)), vol_idx, progress_dlg, msg, res))
+             return false;
++        if (res == MESHLIB_REPAIR_CLOSED) {
++            unchanged_models.push_back(model_name);
++            return true;
++        }
+         //wxGetApp().plater()->changed_mesh(obj_idx);
+         object(obj_idx)->ensure_on_bed();
+         plater->changed_mesh(obj_idx);
+@@ -7054,7 +7061,7 @@ void ObjectList::fix_through_netfabb()
+         int vol_idx{ -1 };
+         for (int obj_idx : obj_idxs) {
+ #if !FIX_THROUGH_NETFABB_ALWAYS
+-            if (object(obj_idx)->get_repaired_errors_count(vol_idx) == 0)
++            if (!is_meshlib_repair_available() && object(obj_idx)->get_repaired_errors_count(vol_idx) == 0)
+                 continue;
+ #endif // FIX_THROUGH_NETFABB_ALWAYS
+             if (!fix_and_update_progress(obj_idx, vol_idx, model_idx, progress_dlg, succes_models, failed_models))
+@@ -7086,6 +7093,12 @@ void ObjectList::fix_through_netfabb()
+         msg += _L_PLURAL("Failed to repair the following model object", "Failed to repair the following model object", failed_models.size()) + ":\n";
+         for (auto& model : failed_models)
+             msg += bullet_suf + from_u8(model.first) + ": " + _(model.second);
++        msg += "\n\n";
++    }
++    if (!unchanged_models.empty()) {
++        msg += _L("Scanned and left unchanged") + ":";
++        for (auto& model : unchanged_models)
++            msg += bullet_suf + from_u8(model);
+     }
+     if (msg.IsEmpty())
+         msg = _L("Repairing was canceled");
+diff --git a/src/slic3r/GUI/Plater.cpp b/src/slic3r/GUI/Plater.cpp
+index 3e15b12..7205ad9 100644
+--- a/src/slic3r/GUI/Plater.cpp
++++ b/src/slic3r/GUI/Plater.cpp
+@@ -149,6 +149,7 @@
+ #include "SyncAmsDialog.hpp"
+ #include "../Utils/ASCIIFolding.hpp"
+ #include "../Utils/FixModelByWin10.hpp"
++#include "../Utils/MeshLibRepair.hpp"
+ #include "../Utils/UndoRedo.hpp"
+ #include "../Utils/PresetUpdater.hpp"
+ #include "../Utils/Process.hpp"
+@@ -22748,6 +22749,10 @@ bool Plater::priv::can_fix_through_netfabb() const
+     std::vector<int> obj_idxs, vol_idxs;
+     sidebar->obj_list()->get_selection_indexes(obj_idxs, vol_idxs);
+ 
++    // The MeshLib tool finds problems Bambu Studio does not count, so it is offered for every model.
++    if (is_meshlib_repair_available())
++        return ! obj_idxs.empty() || ! vol_idxs.empty();
++
+ #if FIX_THROUGH_NETFABB_ALWAYS
+     // Fixing always.
+     return ! obj_idxs.empty() || ! vol_idxs.empty();
+diff --git a/src/slic3r/Utils/FixModelByWin10.cpp b/src/slic3r/Utils/FixModelByWin10.cpp
+index d823c7c..c641255 100644
+--- a/src/slic3r/Utils/FixModelByWin10.cpp
++++ b/src/slic3r/Utils/FixModelByWin10.cpp
+@@ -15,6 +15,7 @@
+ #include <winrt/windows.graphics.printing3d.h>
+ 
+ #include "FixModelByWin10.hpp"
++#include "MeshLibRepair.hpp"
+ 
+ #include <atomic>
+ #include <chrono>
+@@ -203,6 +204,9 @@ static HRESULT winrt_open_file_stream(
+ 
+ bool is_windows10()
+ {
++	// The repair commands are also offered when the MeshLib tool is installed.
++	if (is_meshlib_repair_available())
++		return true;
+ 	HKEY hKey;
+ 	LONG lRes = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0, KEY_READ, &hKey);
+ 	if (lRes == ERROR_SUCCESS) {
+@@ -329,6 +333,8 @@ void fix_model_by_win10_sdk(const std::string &path_src, const std::string &path
+ 
+ bool is_win10_model_repair_available()
+ {
++	if (is_meshlib_repair_available())
++		return true;
+ 	return is_windows10() && winrt_load_runtime_object_library();
+ }
+ 
+@@ -420,6 +426,9 @@ bool fix_mesh_by_win10_sdk(const indexed_triangle_set& mesh,
+ 						   Win10RepairCancelFn         cancel_callback,
+ 						   std::string*                error_message)
+ {
++	if (is_meshlib_repair_available())
++		return fix_mesh_by_meshlib(mesh, repaired_mesh, std::move(progress_callback), std::move(cancel_callback), error_message);
++
+ 	// The caller is expected to run this on a background thread (so the COM
+ 	// context can be created as multi-threaded). Cancellation is polled inside
+ 	// winrt_async_await via throw_on_cancel.
+diff --git a/src/slic3r/Utils/MeshLibRepair.cpp b/src/slic3r/Utils/MeshLibRepair.cpp
+new file mode 100644
+index 0000000..fb92543
+--- /dev/null
++++ b/src/slic3r/Utils/MeshLibRepair.cpp
+@@ -0,0 +1,228 @@
++#include "MeshLibRepair.hpp"
++
++#include <atomic>
++
++namespace Slic3r {
++
++static std::atomic<MeshLibRepairMode> s_meshlib_repair_mode{MeshLibRepairMode::Automatic};
++
++MeshLibRepairModeScope::MeshLibRepairModeScope(MeshLibRepairMode mode) : m_previous(s_meshlib_repair_mode.exchange(mode)) {}
++MeshLibRepairModeScope::~MeshLibRepairModeScope() { s_meshlib_repair_mode = m_previous; }
++
++} // namespace Slic3r
++
++#ifdef _WIN32
++
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <stdexcept>
++#include <vector>
++
++#include <boost/filesystem.hpp>
++#include <boost/log/trivial.hpp>
++
++#include "libslic3r/Utils.hpp"
++
++namespace Slic3r {
++
++namespace {
++
++namespace fs = boost::filesystem;
++
++// Exit codes of the separate tool.
++constexpr DWORD EXIT_REPAIRED = 0;
++constexpr DWORD EXIT_CANCELED = 2;
++
++// Exchange file: "MGM1", vertex count, triangle count (uint32), float32 x y z, int32 a b c.
++constexpr char MESH_FILE_MAGIC[4] = {'M', 'G', 'M', '1'};
++
++static_assert(sizeof(stl_vertex) == 3 * sizeof(float), "vertices must be three packed floats");
++static_assert(sizeof(stl_triangle_vertex_indices) == 3 * sizeof(int32_t), "triangles must be three packed 32 bit indices");
++
++struct FileCloser {
++    void operator()(FILE* file) const { if (file) fclose(file); }
++};
++using ToolFile = std::unique_ptr<FILE, FileCloser>;
++
++struct HandleCloser {
++    void operator()(HANDLE handle) const { if (handle) ::CloseHandle(handle); }
++};
++using HandlePtr = std::unique_ptr<void, HandleCloser>;
++
++fs::path tool_dir() { return fs::path(resources_dir()).parent_path() / "meshlib_repair"; }
++
++bool put(FILE* file, const void* data, size_t bytes) { return bytes == 0 || fwrite(data, 1, bytes, file) == bytes; }
++bool get(FILE* file, void* data, size_t bytes) { return bytes == 0 || fread(data, 1, bytes, file) == bytes; }
++
++void write_mesh(const fs::path& path, const indexed_triangle_set& mesh)
++{
++    ToolFile        file(_wfopen(path.wstring().c_str(), L"wb"));
++    const uint32_t counts[2] = {uint32_t(mesh.vertices.size()), uint32_t(mesh.indices.size())};
++    if (!file || !put(file.get(), MESH_FILE_MAGIC, 4) || !put(file.get(), counts, sizeof(counts)) ||
++        !put(file.get(), mesh.vertices.data(), mesh.vertices.size() * sizeof(stl_vertex)) ||
++        !put(file.get(), mesh.indices.data(), mesh.indices.size() * sizeof(stl_triangle_vertex_indices)))
++        throw std::runtime_error("Could not hand the model to the MeshLib repair tool.");
++}
++
++indexed_triangle_set read_mesh(const fs::path& path)
++{
++    const char* damaged = "The MeshLib repair tool returned a damaged model.";
++    ToolFile     file(_wfopen(path.wstring().c_str(), L"rb"));
++    char        magic[4];
++    uint32_t    counts[2];
++    if (!file || !get(file.get(), magic, 4) || memcmp(magic, MESH_FILE_MAGIC, 4) != 0 || !get(file.get(), counts, sizeof(counts)))
++        throw std::runtime_error(damaged);
++    // Never trust the counts before comparing them with the real file size.
++    const uint64_t expected = 12 + 12 * (uint64_t(counts[0]) + uint64_t(counts[1]));
++    if (counts[0] == 0 || counts[1] == 0 || fs::file_size(path) != expected)
++        throw std::runtime_error(damaged);
++    indexed_triangle_set mesh;
++    mesh.vertices.resize(counts[0]);
++    mesh.indices.resize(counts[1]);
++    if (!get(file.get(), mesh.vertices.data(), mesh.vertices.size() * sizeof(stl_vertex)) ||
++        !get(file.get(), mesh.indices.data(), mesh.indices.size() * sizeof(stl_triangle_vertex_indices)))
++        throw std::runtime_error(damaged);
++    for (const stl_triangle_vertex_indices& triangle : mesh.indices)
++        for (int corner = 0; corner < 3; ++corner)
++            if (triangle[corner] < 0 || uint32_t(triangle[corner]) >= counts[0])
++                throw std::runtime_error(damaged);
++    return mesh;
++}
++
++// The tool replaces this file with "<percent>\t<message>" while it works.
++bool read_status(const fs::path& path, unsigned& percent, std::string& message)
++{
++    ToolFile file(_wfopen(path.wstring().c_str(), L"rb"));
++    if (!file)
++        return false;
++    char         buffer[2048];
++    const size_t length = fread(buffer, 1, sizeof(buffer) - 1, file.get());
++    buffer[length]      = 0;
++    char* tab           = strchr(buffer, '\t');
++    if (!tab)
++        return false;
++    percent = unsigned(std::min(100, std::max(0, atoi(buffer))));
++    message.assign(tab + 1);
++    return true;
++}
++
++// One private folder per repair, removed again whatever happens.
++struct WorkFolder {
++    fs::path path;
++    WorkFolder()
++    {
++        // Prefer the tool's own folder; a protected install location falls back to the system temp folder.
++        const fs::path            name = fs::unique_path("%%%%-%%%%-%%%%");
++        boost::system::error_code ec;
++        path = tool_dir() / "work" / name;
++        if (!fs::create_directories(path, ec)) {
++            path = fs::temp_directory_path() / "meshlib_repair" / name;
++            fs::create_directories(path);
++        }
++    }
++    ~WorkFolder()
++    {
++        boost::system::error_code ec;
++        fs::remove_all(path, ec);
++    }
++};
++
++} // namespace
++
++bool is_meshlib_repair_available()
++{
++    // "ready" is written by the setup as its very last step, so a half finished setup is not used.
++    boost::system::error_code ec;
++    const fs::path            dir = tool_dir();
++    return fs::exists(dir / "runtime" / "ready", ec) && fs::exists(dir / "runtime" / "pythonw.exe", ec) &&
++           fs::exists(dir / "app" / "main.py", ec);
++}
++
++bool fix_mesh_by_meshlib(const indexed_triangle_set& mesh, indexed_triangle_set& repaired_mesh, Win10RepairProgressFn progress_callback,
++                         Win10RepairCancelFn cancel_callback, std::string* error_message)
++{
++    try {
++        const WorkFolder work;
++        const fs::path   dir        = tool_dir();
++        const fs::path   path_in    = work.path / "in.mgm";
++        const fs::path   path_out   = work.path / "out.mgm";
++        const fs::path   path_state = work.path / "status.txt";
++        const fs::path   path_stop  = work.path / "stop";
++        const bool       window     = s_meshlib_repair_mode == MeshLibRepairMode::Window;
++        write_mesh(path_in, mesh);
++
++        auto         quoted = [](const fs::path& path) { return L"\"" + path.wstring() + L"\""; };
++        std::wstring command = quoted(dir / "runtime" / "pythonw.exe") + L" -I " + quoted(dir / "app" / "main.py") +
++                               (window ? L" --window" : L" --auto") + L" --in " + quoted(path_in) + L" --out " + quoted(path_out) +
++                               L" --status " + quoted(path_state) + L" --stop " + quoted(path_stop);
++
++        STARTUPINFOW startup{};
++        startup.cb = sizeof(startup);
++        PROCESS_INFORMATION info{};
++        if (!::CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, dir.wstring().c_str(), &startup, &info))
++            throw std::runtime_error("The MeshLib repair tool could not be started. Run its setup again.");
++        const HandlePtr process(info.hProcess);
++        ::CloseHandle(info.hThread);
++
++        unsigned    percent = 0;
++        std::string message;
++        bool        stopping = false;
++        ULONGLONG   stop_since = 0;
++        while (::WaitForSingleObject(process.get(), 60) == WAIT_TIMEOUT) {
++            if (read_status(path_state, percent, message) && progress_callback)
++                progress_callback(message.c_str(), percent);
++            if (!stopping && cancel_callback && cancel_callback()) {
++                stopping   = true;
++                stop_since = ::GetTickCount64();
++                ToolFile(_wfopen(path_stop.wstring().c_str(), L"wb"));
++            }
++            // A single long MeshLib operation cannot be interrupted from inside: end our own helper.
++            if (stopping && ::GetTickCount64() - stop_since > 2000)
++                ::TerminateProcess(process.get(), EXIT_CANCELED);
++        }
++        DWORD exit_code = 1;
++        ::GetExitCodeProcess(process.get(), &exit_code);
++        read_status(path_state, percent, message);
++        if (window && !stopping && exit_code == EXIT_CANCELED)
++            throw std::runtime_error(MESHLIB_REPAIR_CLOSED);
++        if (stopping || exit_code == EXIT_CANCELED)
++            throw std::runtime_error("Model repair has been canceled.");
++        if (exit_code != EXIT_REPAIRED)
++            throw std::runtime_error(message.empty() ? "The MeshLib repair tool stopped unexpectedly." : message);
++        repaired_mesh = read_mesh(path_out);
++        return true;
++    } catch (const std::exception& ex) {
++        BOOST_LOG_TRIVIAL(warning) << "MeshLib repair: " << ex.what();
++        if (error_message)
++            *error_message = ex.what();
++        return false;
++    }
++}
++
++} // namespace Slic3r
++
++#else // _WIN32
++
++namespace Slic3r {
++
++bool is_meshlib_repair_available() { return false; }
++
++bool fix_mesh_by_meshlib(const indexed_triangle_set&, indexed_triangle_set&, Win10RepairProgressFn, Win10RepairCancelFn, std::string* error_message)
++{
++    if (error_message)
++        *error_message = "MeshLib repair is only available on Windows.";
++    return false;
++}
++
++} // namespace Slic3r
++
++#endif // _WIN32
+diff --git a/src/slic3r/Utils/MeshLibRepair.hpp b/src/slic3r/Utils/MeshLibRepair.hpp
+new file mode 100644
+index 0000000..516c650
+--- /dev/null
++++ b/src/slic3r/Utils/MeshLibRepair.hpp
+@@ -0,0 +1,48 @@
++#ifndef slic3r_Utils_MeshLibRepair_hpp_
++#define slic3r_Utils_MeshLibRepair_hpp_
++
++// Optional repair through a separately installed MeshLib tool.
++//
++// Bambu Studio neither contains nor links MeshLib. If the folder "meshlib_repair" next to the
++// program holds a finished setup, the mesh is handed to that separate program through a file and
++// the repaired mesh is read back. Without it nothing changes.
++
++#include "libslic3r/Win10ModelRepair.hpp"
++
++#include <string>
++
++namespace Slic3r {
++
++enum class MeshLibRepairMode {
++    Automatic, // repair and verify without questions
++    Window     // open the repair window with all controls
++};
++
++// Reported as error_message when the user closed the window without using the result. That is not a failure.
++inline constexpr const char* MESHLIB_REPAIR_CLOSED = "Closed without changes.";
++
++// True when the separate tool has been set up by the user.
++bool is_meshlib_repair_available();
++
++// Same contract as fix_mesh_by_win10_sdk(). Must run on a worker thread.
++bool fix_mesh_by_meshlib(const indexed_triangle_set& mesh,
++                         indexed_triangle_set&       repaired_mesh,
++                         Win10RepairProgressFn       progress_callback,
++                         Win10RepairCancelFn         cancel_callback,
++                         std::string*                error_message);
++
++// Selects the mode for repairs started while the object lives (GUI thread only).
++class MeshLibRepairModeScope {
++public:
++    explicit MeshLibRepairModeScope(MeshLibRepairMode mode);
++    ~MeshLibRepairModeScope();
++    MeshLibRepairModeScope(const MeshLibRepairModeScope&) = delete;
++    MeshLibRepairModeScope& operator=(const MeshLibRepairModeScope&) = delete;
++
++private:
++    MeshLibRepairMode m_previous;
++};
++
++} // namespace Slic3r
++
++#endif // slic3r_Utils_MeshLibRepair_hpp_

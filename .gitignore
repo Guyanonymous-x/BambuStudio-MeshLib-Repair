@@ -1,0 +1,22 @@
+# Bambu Studio's own source and everything built from it (fetched, not ours)
+/source/
+/build/
+/deps/
+/tools/
+/downloads/
+/runtime/
+/test-models/
+/settings/
+/dist/
+
+# Finished versions (releases/v1, v2, ...) are kept on disk, too large for git
+/releases/*
+
+__pycache__/
+*.pyc
+*.log
+*.mgm
+!/releases/README.md
+/Repair window.bat
+# Node.js that Bambu Studio's own build downloads for its device page
+/node-cache/
